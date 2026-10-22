@@ -224,7 +224,12 @@ jobs:
                 // Remove the label only after a successful close so a failed close is
                 // retried on the next run. If this removal fails, the completed-round
                 // check above cleans it up after any reopen instead of re-closing.
-                await removeFeedbackLabel(issue_number);
+                // A cleanup failure must not skip the late-reply recovery below.
+                try {
+                  await removeFeedbackLabel(issue_number);
+                } catch (error) {
+                  core.warning(`Could not remove needs-author-feedback from #${issue_number}: ${error.message}`);
+                }
 
                 // An author reply that landed between the final check and the close
                 // may have been handled while the issue was still open; reopen it, but

@@ -110,6 +110,20 @@ jobs:
               );
               if (!autoClosed) return;
 
+              // Re-read right before reopening: a maintainer may have reopened and closed
+              // the issue again while the comments were being fetched.
+              const { data: fresh } = await github.rest.issues.get({ owner, repo, issue_number });
+              const freshEvents = await github.paginate(github.rest.issues.listEvents, {
+                owner,
+                repo,
+                issue_number,
+                per_page: 100
+              });
+              const freshClosed = freshEvents
+                .filter(e => e.event === "closed")
+                .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))[0];
+              if (fresh.state !== "closed" || freshClosed?.id !== closed.id) return;
+
               await github.rest.issues.update({
                 owner,
                 repo,
