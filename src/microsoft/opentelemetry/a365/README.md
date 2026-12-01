@@ -41,6 +41,17 @@ Core tracing primitives — scopes, configuration, data models, and internal uti
 
 Span export pipeline — processors and exporters for Agent365 and Spectra backends.
 
+Agent365 truncates serialized spans above 1.25 MiB (1,310,720 bytes), replacing
+the largest attributes first with `TRUNCATED`. Per-identity batches are split
+in order using a fixed internal 2 MiB (2,097,152-byte) estimated span payload
+target. This is not a hard HTTP body limit: envelope overhead or an individually
+oversized span can exceed the target, and oversized single spans are not dropped.
+Span-count batch and queue limits are unchanged.
+
+**Breaking configuration change:** `max_payload_bytes` has been removed from
+`Agent365ExporterOptions` and `_Agent365Exporter`; remove this argument from
+existing configuration. There is no replacement payload-byte setting.
+
 | File | Description |
 |------|-------------|
 | `agent365_exporter.py` | `_Agent365Exporter` — SpanExporter that partitions spans by (tenantId, agentId), builds OTLP-like JSON payloads, and POSTs to Agent365 with Bearer token auth and retry logic. |

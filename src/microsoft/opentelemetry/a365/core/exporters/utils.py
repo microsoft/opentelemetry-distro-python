@@ -57,8 +57,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Maximum allowed span size in bytes (250KB)
-MAX_SPAN_SIZE_BYTES = 250 * 1024
+# Serialized span truncation threshold (1.25 MiB).
+MAX_SPAN_SIZE_BYTES = 1_310_720
 
 # Export eligibility is intentionally narrower than GenAI span recognition.
 GEN_AI_OPERATION_NAMES: frozenset[str] = frozenset(
@@ -305,11 +305,6 @@ def is_agent365_exporter_enabled() -> bool:
 # ---------------------------------------------------------------------------
 # Span size estimation and byte-level chunking
 # ---------------------------------------------------------------------------
-
-# Default upper bound on HTTP request body size in bytes. Provides ~100 KB
-# headroom under the A365 1 MB server limit for estimator error and JSON/
-# envelope overhead (e.g. resource attributes and scope wrappers).
-DEFAULT_MAX_PAYLOAD_BYTES = 900_000
 
 # Overhead constant for OTLP JSON span fixed fields (traceId, spanId,
 # parentSpanId, kind, timestamps, status, scope wrapper, etc.). Intentionally
@@ -704,7 +699,6 @@ def create_a365_components(
             contextual_token_resolver=options.contextual_token_resolver,
             cluster_category=options.cluster_category,
             use_s2s_endpoint=options.use_s2s_endpoint,
-            max_payload_bytes=options.max_payload_bytes,
             enable_durable_delivery=not options.disable_offline_storage,
             storage_directory=coerce_storage_directory(options.storage_directory),
         )
