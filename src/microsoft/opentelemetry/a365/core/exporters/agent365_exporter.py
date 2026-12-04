@@ -50,7 +50,6 @@ from microsoft.opentelemetry.a365.core.exporters.token_resolver_context import (
     TokenResolverContext,
 )
 from microsoft.opentelemetry.a365.core.exporters.utils import (
-    DEFAULT_MAX_PAYLOAD_BYTES,
     build_export_url,
     chunk_by_size,
     estimate_span_bytes,
@@ -70,6 +69,9 @@ from microsoft.opentelemetry.a365.constants import A365_HTTP_TIMEOUT_SECONDS, GE
 # Hardcoded constants - not configurable
 DEFAULT_HTTP_TIMEOUT_SECONDS = A365_HTTP_TIMEOUT_SECONDS
 DEFAULT_ENDPOINT_URL = "https://agent365.svc.cloud.microsoft"
+
+# Estimated per-chunk span payload target, not a hard HTTP body limit.
+_ESTIMATED_BATCH_PAYLOAD_TARGET_BYTES = 2_097_152
 
 _403_DOCS_URL = "https://aka.ms/a365-403"
 _403_FOUNDRY_URL = "https://aka.ms/foundry-grant-agent-365-permissions"
@@ -95,14 +97,11 @@ class _Agent365Exporter(SpanExporter):
         contextual_token_resolver: Optional[Callable[[TokenResolverContext], str | None]] = None,
         cluster_category: str = "prod",
         use_s2s_endpoint: bool = False,
-        max_payload_bytes: int = DEFAULT_MAX_PAYLOAD_BYTES,
         storage_directory: Optional[str | Path] = None,
         enable_durable_delivery: bool = True,
     ):
         if token_resolver is None and contextual_token_resolver is None:
             raise ValueError("token_resolver or contextual_token_resolver must be provided.")
-        if max_payload_bytes <= 0:
-            raise ValueError(f"max_payload_bytes must be positive, got {max_payload_bytes}")
         self._session = requests.Session()
         self._closed = False
         self._lock = threading.Lock()
@@ -114,7 +113,6 @@ class _Agent365Exporter(SpanExporter):
         self._contextual_token_resolver = contextual_token_resolver
         self._cluster_category = cluster_category
         self._use_s2s_endpoint = use_s2s_endpoint
-        self._max_payload_bytes = max_payload_bytes
         self._domain_override = get_validated_domain_override()
         self.record_sdkstats = is_sdkstats_enabled()
 
@@ -274,7 +272,7 @@ class _Agent365Exporter(SpanExporter):
                 chunks = chunk_by_size(
                     mapped_spans,
                     lambda ms: estimate_span_bytes(ms[0]),
-                    self._max_payload_bytes,
+                    _ESTIMATED_BATCH_PAYLOAD_TARGET_BYTES,
                 )
 
                 if len(chunks) > 1:
@@ -518,17 +516,16 @@ class _Agent365Exporter(SpanExporter):
         )
         # Defensive check: the estimator covers per-span content but not envelope
         # overhead (resource attributes, scope wrappers). Warn if the assembled
-        # body exceeds the configured limit so operators can observe estimator
-        # drift before the server starts rejecting requests.
-        if body_bytes > self._max_payload_bytes:
+        # body exceeds the internal target so operators can observe estimator drift.
+        if body_bytes > _ESTIMATED_BATCH_PAYLOAD_TARGET_BYTES:
             logger.warning(
-                "Chunk %d of %d body size (%d bytes) exceeds max_payload_bytes (%d); "
+                "Chunk %d of %d body size (%d bytes) exceeds estimated batch payload target (%d); "
                 "estimator may be under-counting envelope overhead. "
                 "Tenant: %s, agent: %s, spans: %d.",
                 index + 1,
                 total,
                 body_bytes,
-                self._max_payload_bytes,
+                _ESTIMATED_BATCH_PAYLOAD_TARGET_BYTES,
                 tenant_id,
                 agent_id,
                 len(chunk),

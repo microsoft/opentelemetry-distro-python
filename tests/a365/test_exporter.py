@@ -127,13 +127,13 @@ class TestAgent365ExporterInit(unittest.TestCase):
         with self.assertRaises(ValueError):
             _Agent365Exporter(token_resolver=None)
 
-    def test_raises_on_zero_max_payload_bytes(self):
-        with self.assertRaises(ValueError):
-            _Agent365Exporter(token_resolver=lambda a, t: "token", max_payload_bytes=0)
-
-    def test_raises_on_negative_max_payload_bytes(self):
-        with self.assertRaises(ValueError):
-            _Agent365Exporter(token_resolver=lambda a, t: "token", max_payload_bytes=-1)
+    def test_rejects_removed_max_payload_bytes_option(self):
+        with self.assertRaisesRegex(TypeError, "max_payload_bytes"):
+            exporter = _Agent365Exporter(  # pylint: disable=unexpected-keyword-arg
+                token_resolver=lambda a, t: "token",
+                max_payload_bytes=2_097_152,  # type: ignore[call-arg]
+            )
+            exporter.shutdown()
 
     def test_creates_with_valid_resolver(self):
         exporter = make_exporter()

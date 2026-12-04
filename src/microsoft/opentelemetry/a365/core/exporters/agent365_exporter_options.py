@@ -7,7 +7,7 @@
 """Configuration options for the Agent365 span exporter.
 
 Defines the tunable settings—such as the ingestion endpoint, authentication
-token resolvers, and payload size limits—used to construct an Agent365
+token resolvers, and span-count batch limits—used to construct an Agent365
 exporter.
 """
 
@@ -17,7 +17,6 @@ from collections.abc import Callable
 from typing import Optional
 
 from microsoft.opentelemetry.a365.core.exporters.token_resolver_context import TokenResolverContext
-from microsoft.opentelemetry.a365.core.exporters.utils import DEFAULT_MAX_PAYLOAD_BYTES
 
 
 class Agent365ExporterOptions:
@@ -25,6 +24,10 @@ class Agent365ExporterOptions:
 
     Either ``token_resolver`` or ``contextual_token_resolver`` must be set.
     When both are set, ``contextual_token_resolver`` takes precedence.
+
+    Span truncation uses a fixed 1.25 MiB (1,310,720-byte) threshold, and
+    estimated batch payloads target 2 MiB (2,097,152 bytes). These byte
+    thresholds are internal and cannot be configured.
     """
 
     def __init__(
@@ -37,7 +40,6 @@ class Agent365ExporterOptions:
         scheduled_delay_ms: int = 5000,
         exporter_timeout_ms: int = 30000,
         max_export_batch_size: int = 512,
-        max_payload_bytes: int = DEFAULT_MAX_PAYLOAD_BYTES,
         disable_offline_storage: bool = False,
         storage_directory: Optional[str] = None,
     ):
@@ -55,10 +57,6 @@ class Agent365ExporterOptions:
             scheduled_delay_ms: Delay between export batches (ms).
             exporter_timeout_ms: Timeout for the export operation (ms).
             max_export_batch_size: Maximum batch size for export operations.
-            max_payload_bytes: Upper bound on HTTP request body size in bytes. The exporter
-                splits per-identity batches into sub-batches whose estimated size stays under
-                this limit, providing headroom under the A365 1 MB server limit. Default is
-                900_000 (~100 KB headroom for estimator error and JSON envelope overhead).
             disable_offline_storage: When True, disables durable delivery (no disk writes or
                 replay). Defaults to False (storage enabled).
             storage_directory: Root for an Agent365-only ``a365`` cache subdirectory.
@@ -76,6 +74,5 @@ class Agent365ExporterOptions:
         self.scheduled_delay_ms = scheduled_delay_ms
         self.exporter_timeout_ms = exporter_timeout_ms
         self.max_export_batch_size = max_export_batch_size
-        self.max_payload_bytes = max_payload_bytes
         self.disable_offline_storage = disable_offline_storage
         self.storage_directory = storage_directory

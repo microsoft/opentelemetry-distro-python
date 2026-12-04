@@ -1,6 +1,14 @@
 # Release History
 # Unreleased
 
+### Breaking Changes
+- Remove `max_payload_bytes` from `Agent365ExporterOptions` and `_Agent365Exporter`.
+  Remove this argument from existing configuration; there is no replacement byte-limit option.
+  Agent365 now uses a fixed internal 2 MiB (2,097,152-byte) estimated batch payload target
+  and a 1.25 MiB (1,310,720-byte) serialized span truncation threshold.
+  Span-count limits and existing truncation/chunking behavior are unchanged.
+  ([#332](https://github.com/microsoft/opentelemetry-distro-python/pull/332))
+
 ### Bugs Fixed
 - Skip A365 OpenAI Agents instrumentation when the optional `openai-agents` SDK is not installed.
   ([#325](https://github.com/microsoft/opentelemetry-distro-python/pull/325))
