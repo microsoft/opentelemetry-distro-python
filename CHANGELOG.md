@@ -1,6 +1,8 @@
 # Release History
 # Unreleased
 
+# 1.6.1 (2026-12-02)
+
 ### Bugs Fixed
 - Skip A365 OpenAI Agents instrumentation when the optional `openai-agents` SDK is not installed.
   ([#325](https://github.com/microsoft/opentelemetry-distro-python/pull/325))
