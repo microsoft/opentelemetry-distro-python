@@ -142,6 +142,60 @@ string arguments/results remain supported. See the A365 guide for complete examp
 
 > For A365 token resolver patterns, baggage, and scope classes, see the [A365 guide](https://github.com/microsoft/opentelemetry-distro-python/blob/main/A365_DOCUMENTATION.md).
 
+### Azure Monitor multi-endpoint routing (preview)
+
+Use multi-endpoint routing to send telemetry from one application to different
+Application Insights resources. This preview requires a routing-enabled Azure
+Monitor exporter.
+
+> The distro currently depends on exporter 1.0.0b59, which does not include
+> routing. Use a routing-enabled 1.0.0b60 development build for this preview.
+
+Enable the feature before configuring OpenTelemetry. Restart the process after
+changing the setting.
+
+```powershell
+$env:APPLICATIONINSIGHTS_EXPERIMENTAL_FEATURES = "multi_endpoint_routing"
+```
+
+```python
+from microsoft.opentelemetry import use_microsoft_opentelemetry
+from opentelemetry import trace
+
+use_microsoft_opentelemetry(
+    enable_azure_monitor=True,
+    azure_monitor_enable_live_metrics=False,
+    azure_monitor_enable_performance_counters=False,
+)
+
+destination = {
+    "microsoft.instrumentation_key": "<destination-instrumentation-key>",
+    "microsoft.ingestion_endpoint": "https://<destination-ingestion-host>/",
+    "microsoft.multi_endpoint_cloud_role": "my-routed-service",
+}
+
+with trace.get_tracer(__name__).start_as_current_span("routed-operation", attributes=destination):
+    pass
+```
+
+- No routing-specific distro argument or default connection string is required.
+- Set both destination attributes on each span, log, or metric measurement.
+  Logs accept them through `extra`; metrics accept them as measurement attributes.
+- Each item is routed independently. Span events inherit their parent span's destination.
+- Child spans, logs, and metrics do not inherit routing attributes from the current span,
+  resource, or baggage. Items with missing or invalid destinations are dropped, not sent
+  to the host connection string.
+- Set `microsoft.multi_endpoint_cloud_role` on each item. Missing, blank, or non-string
+  values use `unknown_service`, not the resource's `service.name`.
+- For Microsoft Entra ID authentication, also set
+  `microsoft.ingestion_auth` to `"aad"` and configure
+  `azure_monitor_exporter_credential`. Other items use key-based ingestion.
+
+See the [runnable sample](samples/distro/multi_endpoint_routing/README.md)
+for two-destination traces and logs. For routing behavior, authentication, and
+limitations, see the
+[exporter documentation](https://github.com/Azure/azure-sdk-for-python/blob/main/sdk/monitor/azure-monitor-opentelemetry-exporter/README.md#multi-endpoint-routing-preview).
+
 ### InvokeAgent semantic parameters
 
 Manual `InvokeAgentScope` instrumentation accepts Python-native request and response parameter models:
@@ -365,6 +419,7 @@ remain enabled by default.
 | [samples/distro/tracing.py](https://github.com/microsoft/opentelemetry-distro-python/blob/main/samples/distro/tracing.py) | Azure Monitor | Basic tracing |
 | [samples/distro/metrics.py](https://github.com/microsoft/opentelemetry-distro-python/blob/main/samples/distro/metrics.py) | Azure Monitor | Metrics collection |
 | [samples/distro/logging_sample.py](https://github.com/microsoft/opentelemetry-distro-python/blob/main/samples/distro/logging_sample.py) | Azure Monitor | Log export |
+| [Multi-endpoint routing](samples/distro/multi_endpoint_routing/README.md) | Azure Monitor | Route traces, span events, and logs to two resources |
 | [samples/distro/custom_events.py](https://github.com/microsoft/opentelemetry-distro-python/blob/main/samples/distro/custom_events.py) | Azure Monitor | Custom event logging |
 | [samples/distro/fastapi_app.py](https://github.com/microsoft/opentelemetry-distro-python/blob/main/samples/distro/fastapi_app.py) | Azure Monitor | FastAPI web app |
 | [samples/openai/](https://github.com/microsoft/opentelemetry-distro-python/tree/main/samples/openai/) | GenAI | OpenAI chat + Agents SDK |
