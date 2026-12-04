@@ -5,6 +5,11 @@
 - Skip A365 OpenAI Agents instrumentation when the optional `openai-agents` SDK is not installed.
   ([#325](https://github.com/microsoft/opentelemetry-distro-python/pull/325))
 
+### Other Changes
+- Add Azure Monitor multi-endpoint routing documentation, a multi-endpoint routing
+  sample, and regression tests.
+  ([#303](https://github.com/microsoft/opentelemetry-distro-python/pull/303))
+
 # 1.6.0 (2026-11-05)
 
 ### Features Added
