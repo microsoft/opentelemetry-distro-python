@@ -4,18 +4,20 @@
 import json
 import os
 import socket
-import subprocess
-import sys
 import time
 from contextlib import ExitStack
+from datetime import datetime, timedelta, timezone
 from importlib.util import find_spec
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 from azure.core.pipeline.transport import HttpRequest, HttpResponse, HttpTransport
 from azure.core.credentials import AccessToken
+from azure.monitor.opentelemetry.exporter import AzureMonitorTraceExporter
 from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import ReadableSpan
+from opentelemetry.sdk.trace.export import SpanExportResult
+from opentelemetry.trace import SpanContext
 
 from microsoft.opentelemetry import use_microsoft_opentelemetry
 
@@ -28,9 +30,9 @@ HOST_KEY = "1234abcd-5678-4efa-8abc-1234567890ab"
 
 
 class _Response(HttpResponse):
-    def __init__(self, request):
+    def __init__(self, request, status_code=200):
         super().__init__(request, None)
-        self.status_code = 200
+        self.status_code = status_code
         self.headers = {"Content-Type": "application/json"}
         self.content_type = "application/json"
         count = len(json.loads(request.body))
@@ -87,6 +89,16 @@ def _routing_transport(monkeypatch):
 
 @requires_routing
 @pytest.mark.parametrize(
+    "role_attributes,expected_role",
+    [
+        ({}, "unknown_service"),
+        ({"microsoft.multi_endpoint_cloud_role": " destination-service "}, "destination-service"),
+        ({"microsoft.multi_endpoint_cloud_role": " "}, "unknown_service"),
+        ({"microsoft.multi_endpoint_cloud_role": 123}, "unknown_service"),
+    ],
+    ids=["missing", "set", "blank", "invalid"],
+)
+@pytest.mark.parametrize(
     "features,with_host,routing",
     [
         ("multi_endpoint_routing", True, True),
@@ -100,7 +112,15 @@ def _routing_transport(monkeypatch):
     ids=["with-host", "without-host", "multiple-features", "other-feature", "wrong-name", "empty", "unset"],
 )
 def test_distro_routes_all_signals(
-    features, with_host, routing, routing_transport, isolated_loggers, tmp_path, monkeypatch
+    features,
+    with_host,
+    routing,
+    role_attributes,
+    expected_role,
+    routing_transport,
+    isolated_loggers,
+    tmp_path,
+    monkeypatch,
 ):
     logger = isolated_loggers("routing-end-to-end")
     credential = MagicMock(spec=["get_token"])
@@ -149,6 +169,7 @@ def test_distro_routes_all_signals(
                 "microsoft.instrumentation_key": key,
                 "microsoft.ingestion_endpoint": endpoint,
                 "microsoft.ingestion_auth": auth,
+                **role_attributes,
             }
             with tracer.start_as_current_span(f"operation-{key}", attributes=attributes) as span:
                 span.add_event("routed-event")
@@ -188,56 +209,131 @@ def test_distro_routes_all_signals(
             metric = next(item for item in items if item["data"]["baseType"] == "MetricData")
             assert metric["data"]["baseData"]["metrics"][0]["value"] == 1
         for item in items:
-            assert item["tags"]["ai.cloud.role"] == "routing-service"
+            assert item["tags"]["ai.cloud.role"] == (expected_role if routing else "routing-service")
             assert item["tags"]["ai.cloud.roleInstance"] == "routing-instance"
             if routing:
-                properties = item["data"]["baseData"]["properties"]
-                assert "microsoft.instrumentation_key" not in properties
-                assert "microsoft.ingestion_endpoint" not in properties
-                assert "microsoft.ingestion_auth" not in properties
+                assert {
+                    "microsoft.instrumentation_key",
+                    "microsoft.ingestion_endpoint",
+                    "microsoft.ingestion_auth",
+                    "microsoft.multi_endpoint_cloud_role",
+                }.isdisjoint(item["data"]["baseData"]["properties"])
 
 
-def _run_demo(script_name, tmp_path):
-    pytest.importorskip("cryptography", reason="Install the local routing demo requirements to test verified HTTPS")
-    script = Path(__file__).resolve().parents[2] / "samples" / "distro" / "multi_endpoint_routing" / script_name
-    result = subprocess.run(
-        [sys.executable, str(script), "--output", str(tmp_path)],
-        capture_output=True,
-        text=True,
-        timeout=180,
-        check=False,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    return result.stdout
+@pytest.fixture(name="routing_exporter")
+def _routing_exporter(routing_transport, tmp_path, monkeypatch):
+    monkeypatch.setenv("APPLICATIONINSIGHTS_EXPERIMENTAL_FEATURES", "multi_endpoint_routing")
+    with ExitStack() as stack:
+
+        def create_exporter():
+            exporter = AzureMonitorTraceExporter(
+                transport=routing_transport,
+                storage_directory=str(tmp_path / "retry"),
+                storage_min_retry_interval=2,
+                storage_maintenance_period=3600,
+                retry_total=0,
+            )
+            stack.callback(exporter.shutdown)
+            return exporter
+
+        yield create_exporter
+
+
+def _routed_spans(prefix):
+    return [
+        ReadableSpan(
+            name=f"{prefix}-{key}",
+            context=SpanContext(trace_id=1, span_id=index, is_remote=False),
+            start_time=0,
+            end_time=1_000_000,
+            resource=Resource({"service.name": "routing-service"}),
+            attributes={
+                "microsoft.instrumentation_key": key,
+                "microsoft.ingestion_endpoint": endpoint,
+            },
+        )
+        for index, (key, endpoint) in enumerate(
+            [("key-one", "https://one.example/"), ("key-two", "https://two.example/")], start=1
+        )
+    ]
 
 
 @requires_routing
-def test_offline_storage_survives_process_restart(tmp_path):
-    output = _run_demo("restart_demo.py", tmp_path)
-    assert "PASS: process restart, durable storage, route reopening, exact replay, and disk cleanup." in output
-    runs = list(tmp_path.glob("restart-*"))
-    assert len(runs) == 1
-    written = json.loads((runs[0] / "process-write.json").read_text(encoding="utf-8"))
-    reopened = json.loads((runs[0] / "process-reopen.json").read_text(encoding="utf-8"))
-    assert written["pid"] != reopened["pid"]
-    assert written["pending_blobs"] > 0
-    assert reopened["pending_blobs"] == 0
+@pytest.mark.parametrize("replay_failures", [0, 2], ids=["restart", "repeated-failures"])
+def test_offline_storage_reopens_and_recovers(
+    routing_exporter, routing_transport, tmp_path, monkeypatch, replay_failures
+):
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr("azure.monitor.opentelemetry.exporter._storage._now", lambda: now)
+    routing_transport.send.side_effect = lambda request, **kwargs: _Response(request, status_code=503)
+    exporter = routing_exporter()
+
+    with patch("azure.monitor.opentelemetry.exporter.export._base.time", wraps=time) as clock:
+        clock.monotonic.return_value = 100
+        assert exporter.export(_routed_spans("pending")) == SpanExportResult.FAILURE
+        pending = {call.args[0].url: json.loads(call.args[0].body) for call in routing_transport.send.call_args_list}
+        assert set(pending) == {"https://one.example/v2.1/track", "https://two.example/v2.1/track"}
+        blobs = list(tmp_path.rglob("*.blob*"))
+        assert len(blobs) == 2
+        saved = {path.parent: path.read_bytes() for path in blobs}
+        assert len(saved) == 2
+        exporter.shutdown()
+
+        exporter = routing_exporter()
+        routing_transport.send.side_effect = lambda request, **kwargs: _Response(request)
+        assert exporter.export(_routed_spans("fresh")) == SpanExportResult.SUCCESS
+        assert {path.parent: path.read_bytes() for path in tmp_path.rglob("*.blob*")} == saved
+        routing_transport.send.reset_mock()
+        routing_transport.send.side_effect = lambda request, **kwargs: _Response(request, status_code=503)
+
+        for _ in range(replay_failures):
+            now += timedelta(seconds=3)
+            clock.monotonic.return_value += 3
+            exporter._transmit_routes_from_storage()
+            assert routing_transport.send.call_count == 2
+            assert {path.parent: path.read_bytes() for path in tmp_path.rglob("*.blob*")} == saved
+            routing_transport.send.reset_mock()
+            exporter._transmit_routes_from_storage()
+            routing_transport.send.assert_not_called()
+
+        now += timedelta(seconds=3)
+        clock.monotonic.return_value += 3
+        routing_transport.send.side_effect = lambda request, **kwargs: _Response(request)
+        exporter._transmit_routes_from_storage()
+        assert routing_transport.send.call_count == 2
+        replayed = {call.args[0].url: json.loads(call.args[0].body) for call in routing_transport.send.call_args_list}
+        assert replayed == pending
+        assert not list(tmp_path.rglob("*.blob*"))
 
 
 @requires_routing
-@pytest.mark.parametrize(
-    "script_name,expected",
-    [
-        (
-            "crash_demo.py",
-            "PASS: abrupt mid-write exit, committed-data recovery, partial-batch isolation, and stale-file cleanup.",
-        ),
-        (
-            "repeated_failure_demo.py",
-            "PASS: repeated replay failures, renewed backoff, preserved payloads, and eventual recovery.",
-        ),
-    ],
-)
-def test_offline_storage_fault_recovery(script_name, expected, tmp_path):
-    output = _run_demo(script_name, tmp_path)
-    assert expected in output
+def test_interrupted_storage_write_preserves_committed_payloads(
+    routing_exporter, routing_transport, tmp_path, monkeypatch, caplog
+):
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr("azure.monitor.opentelemetry.exporter._storage._now", lambda: now)
+    routing_transport.send.side_effect = lambda request, **kwargs: _Response(request, status_code=503)
+    exporter = routing_exporter()
+    assert exporter.export(_routed_spans("committed")) == SpanExportResult.FAILURE
+    committed = {path: path.read_bytes() for path in tmp_path.rglob("*.blob*")}
+    assert len(committed) == 2
+
+    with patch("azure.monitor.opentelemetry.exporter._storage.os.rename", side_effect=OSError("interrupted commit")):
+        assert exporter.export(_routed_spans("uncommitted")) == SpanExportResult.FAILURE
+    assert caplog.text.count("Could not store telemetry for retry") == 2
+    assert {path: path.read_bytes() for path in committed} == committed
+    assert len(list(tmp_path.rglob("*.tmp"))) == 2
+    exporter.shutdown()
+
+    now += timedelta(seconds=61)
+    exporter = routing_exporter()
+    routing_transport.send.reset_mock()
+    routing_transport.send.side_effect = lambda request, **kwargs: _Response(request)
+    assert exporter.export(_routed_spans("fresh")) == SpanExportResult.SUCCESS
+    names = [
+        item["data"]["baseData"]["name"]
+        for call in routing_transport.send.call_args_list
+        for item in json.loads(call.args[0].body)
+    ]
+    assert sorted(names) == ["committed-key-one", "committed-key-two", "fresh-key-one", "fresh-key-two"]
+    assert not list(tmp_path.rglob("*.blob*"))
