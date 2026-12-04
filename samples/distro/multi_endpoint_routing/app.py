@@ -15,6 +15,7 @@ def main() -> None:
     os.environ["APPLICATIONINSIGHTS_EXPERIMENTAL_FEATURES"] = "multi_endpoint_routing"
     use_microsoft_opentelemetry(
         enable_azure_monitor=True,
+        azure_monitor_enable_live_metrics=False,
     )
     tracer = trace.get_tracer(__name__)
     logger = logging.getLogger("routing-sample")
