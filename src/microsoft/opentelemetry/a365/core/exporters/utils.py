@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, List, Optional, TypeVar
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SpanProcessor
@@ -247,8 +247,8 @@ def get_validated_domain_override() -> str | None:
 
     if domain_override.lower().startswith("http://"):
         logger.warning(
-            "Domain override uses insecure HTTP. Telemetry data (including "
-            "bearer tokens) will be transmitted in cleartext."
+            "Domain override uses insecure HTTP. Agent365 exports to this endpoint "
+            "will be refused because bearer tokens require HTTPS."
         )
 
     return domain_override
@@ -256,10 +256,12 @@ def get_validated_domain_override() -> str | None:
 
 def build_export_url(endpoint: str, agent_id: str, tenant_id: str, use_s2s_endpoint: bool = False) -> str:
     """Construct the full export URL from endpoint and agent ID."""
+    tenant_segment = quote(tenant_id, safe="")
+    agent_segment = quote(agent_id, safe="")
     endpoint_path = (
-        f"/observabilityService/tenants/{tenant_id}/otlp/agents/{agent_id}/traces"
+        f"/observabilityService/tenants/{tenant_segment}/otlp/agents/{agent_segment}/traces"
         if use_s2s_endpoint
-        else f"/observability/tenants/{tenant_id}/otlp/agents/{agent_id}/traces"
+        else f"/observability/tenants/{tenant_segment}/otlp/agents/{agent_segment}/traces"
     )
 
     parsed = urlparse(endpoint)
@@ -509,7 +511,8 @@ def _create_fic_token_resolver(scope_override: Optional[str] = None) -> Callable
                 fmi_path=instance_id,
             )
             if "access_token" not in result:
-                logger.warning("FIC step 1 (app token) failed: %s", result.get("error_description", result))
+                logger.warning("FIC step 1 (app token) failed: %s", result.get("error", "unknown_error"))
+                logger.debug("FIC step 1 (app token) error description: %s", result.get("error_description"))
                 return None
             agent_token = result["access_token"]
 
@@ -524,7 +527,8 @@ def _create_fic_token_resolver(scope_override: Optional[str] = None) -> Callable
                 scopes=["api://AzureAdTokenExchange/.default"],
             )
             if "access_token" not in result:
-                logger.warning("FIC step 2 (instance token) failed: %s", result.get("error_description", result))
+                logger.warning("FIC step 2 (instance token) failed: %s", result.get("error", "unknown_error"))
+                logger.debug("FIC step 2 (instance token) error description: %s", result.get("error_description"))
                 return None
             instance_token = result["access_token"]
 
@@ -538,7 +542,8 @@ def _create_fic_token_resolver(scope_override: Optional[str] = None) -> Callable
                 },
             )
             if "access_token" not in result:
-                logger.warning("FIC step 3 (user FIC token) failed: %s", result.get("error_description", result))
+                logger.warning("FIC step 3 (user FIC token) failed: %s", result.get("error", "unknown_error"))
+                logger.debug("FIC step 3 (user FIC token) error description: %s", result.get("error_description"))
                 return None
 
             access_token = result["access_token"]
@@ -551,7 +556,8 @@ def _create_fic_token_resolver(scope_override: Optional[str] = None) -> Callable
             return access_token  # type: ignore[no-any-return]
 
         except Exception:
-            logger.warning("FIC token flow failed.", exc_info=True)
+            logger.warning("FIC token flow failed.")
+            logger.debug("FIC token flow failure details.", exc_info=True)
             return None
 
     return _resolve

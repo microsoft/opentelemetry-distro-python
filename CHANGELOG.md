@@ -2,6 +2,7 @@
 # Unreleased
 
 ### Bugs Fixed
+- Agent365 exporter refuses live exports to non-HTTPS endpoints before resolving a bearer token, encodes tenant and agent IDs as URL path segments, disables redirects, and keeps response bodies, headers and token-acquisition error details out of default-level logs.
 - Skip A365 OpenAI Agents instrumentation when the optional `openai-agents` SDK is not installed.
   ([#325](https://github.com/microsoft/opentelemetry-distro-python/pull/325))
 
