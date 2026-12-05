@@ -312,6 +312,32 @@ class TestAgent365ExporterExport(unittest.TestCase):
         self.assertIn("custom.host.com", url_arg)
         exporter.shutdown()
 
+    @patch.dict(os.environ, {"A365_OBSERVABILITY_DOMAIN_OVERRIDE": "http://plaintext.example.test"})
+    def test_non_https_live_endpoint_fails_before_resolving_token(self):
+        resolver = MagicMock(return_value="token")
+        exporter = make_exporter(token_resolver=resolver)
+        exporter._post_once = MagicMock(return_value=_delivered())
+        result = exporter.export([_make_span()])
+        self.assertEqual(result, SpanExportResult.FAILURE)
+        resolver.assert_not_called()
+        exporter._post_once.assert_not_called()
+        exporter.shutdown()
+
+    def test_post_once_disables_redirects_and_keeps_response_detail_out_of_error_logs(self):
+        exporter = make_exporter()
+        exporter._session = MagicMock()
+        exporter._session.post.return_value = _make_response(
+            400, headers={"www-authenticate": "secret-challenge"}, text="secret-body"
+        )
+        logger_name = "microsoft.opentelemetry.a365.core.exporters.agent365_exporter"
+        with self.assertLogs(logger_name, level="INFO") as logs:
+            exporter._post_once("https://example.test/traces", "{}", {})
+        self.assertFalse(exporter._session.post.call_args.kwargs["allow_redirects"])
+        joined = "\n".join(logs.output)
+        self.assertNotIn("secret-body", joined)
+        self.assertNotIn("secret-challenge", joined)
+        exporter.shutdown()
+
 
 class TestAgent365ExporterBuildRequest(unittest.TestCase):
     @patch.dict(os.environ, {}, clear=True)
