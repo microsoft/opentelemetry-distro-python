@@ -180,6 +180,14 @@ class TestBuildExportUrl(unittest.TestCase):
         url = build_export_url("example.com", "agent1", "tenant1")
         self.assertTrue(url.startswith("https://example.com/"))
 
+    def test_identifiers_are_encoded_as_single_path_segments(self):
+        url = build_export_url("https://example.com", "agent?injected=1/../x", "tenant#frag")
+        self.assertEqual(
+            url,
+            "https://example.com/observability/tenants/tenant%23frag/otlp/agents/"
+            "agent%3Finjected%3D1%2F..%2Fx/traces?api-version=1",
+        )
+
 
 class TestGetValidatedDomainOverride(unittest.TestCase):
     def test_not_set(self):
