@@ -290,6 +290,26 @@ class TestEnableKwargsPassthrough(unittest.TestCase):
     """Tests that azure_monitor_ kwargs are remapped and passed through."""
 
     @patch("microsoft.opentelemetry._distro._append_azure_monitor_components", return_value=(None, None, None))
+    @patch.dict(
+        "os.environ",
+        {"APPLICATIONINSIGHTS_EXPERIMENTAL_FEATURES": "gen_ai_input_output_limit_increase,multi_endpoint_routing"},
+    )
+    def test_multi_endpoint_routing_uses_exporter_feature_environment(self, append_mock):
+        use_microsoft_opentelemetry(enable_azure_monitor=True)
+        otel_kwargs, azure_kwargs = append_mock.call_args[0]
+        self.assertNotIn("enable_multi_endpoint_routing", azure_kwargs)
+        self.assertNotIn("enable_multi_endpoint_routing", otel_kwargs)
+        self.assertNotIn("azure_monitor_enable_multi_endpoint_routing", azure_kwargs)
+        self.assertNotIn("azure_monitor_enable_multi_endpoint_routing", otel_kwargs)
+
+    @patch("microsoft.opentelemetry._distro._append_azure_monitor_components", return_value=(None, None, None))
+    def test_multi_endpoint_routing_not_supplied_by_default(self, append_mock):
+        use_microsoft_opentelemetry(enable_azure_monitor=True)
+        otel_kwargs, azure_kwargs = append_mock.call_args[0]
+        self.assertNotIn("enable_multi_endpoint_routing", azure_kwargs)
+        self.assertNotIn("azure_monitor_enable_multi_endpoint_routing", otel_kwargs)
+
+    @patch("microsoft.opentelemetry._distro._append_azure_monitor_components", return_value=(None, None, None))
     def test_enable_live_metrics_passed_through(self, append_mock):
         """azure_monitor_enable_live_metrics is remapped and forwarded."""
         use_microsoft_opentelemetry(
@@ -1101,19 +1121,27 @@ class TestA365OfflineStorageKwargs(unittest.TestCase):
         self.assertIsNone(exporter_kwargs["storage_directory"])
 
     @patch("microsoft.opentelemetry.a365.core.exporters.utils._create_default_token_resolver")
-    def test_empty_storage_directory_raises_value_error(self, default_resolver_mock):
-        """An explicitly empty storage_directory must raise ValueError rather
-        than silently defaulting to the platform path."""
+    def test_empty_storage_directory_disables_only_buffering(self, default_resolver_mock):
+        from microsoft.opentelemetry.a365.core.exporters.agent365_exporter import logger
+
         default_resolver_mock.return_value = lambda aid, tid: "token"
-        with patch("microsoft.opentelemetry.a365.core.exporters.agent365_exporter._Agent365Exporter"):
-            otel_kwargs = {"span_processors": []}
-            with self.assertRaises(ValueError):
-                _append_a365_components(
-                    True,
-                    otel_kwargs,
-                    enable_observability_exporter=True,
-                    storage_directory="",
-                )
+        otel_kwargs = {"span_processors": []}
+        _append_a365_components(
+            True,
+            otel_kwargs,
+            enable_observability_exporter=True,
+            storage_directory="",
+        )
+        exporter = otel_kwargs["span_processors"][-1].span_exporter
+        try:
+            with self.assertLogs(logger, level="ERROR") as logs:
+                exporter._ensure_durable_initialized()
+            self.assertIn("Durable delivery disabled", "\n".join(logs.output))
+            self.assertFalse(exporter._enable_durable_delivery)
+            self.assertIsNone(exporter._storage)
+        finally:
+            for processor in otel_kwargs["span_processors"]:
+                processor.shutdown()
 
 
 class TestA365Components(unittest.TestCase):

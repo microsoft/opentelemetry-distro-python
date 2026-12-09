@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, List, Optional, TypeVar
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SpanProcessor
@@ -70,6 +70,7 @@ GEN_AI_OPERATION_NAMES: frozenset[str] = frozenset(
         APPLY_GUARDRAIL_OPERATION_NAME,
         InferenceOperationType.CHAT.value,
     }
+    | {operation.name.lower() for operation in InferenceOperationType}
 )
 
 
@@ -246,8 +247,8 @@ def get_validated_domain_override() -> str | None:
 
     if domain_override.lower().startswith("http://"):
         logger.warning(
-            "Domain override uses insecure HTTP. Telemetry data (including "
-            "bearer tokens) will be transmitted in cleartext."
+            "Domain override uses insecure HTTP. Agent365 exports to this endpoint "
+            "will be refused because bearer tokens require HTTPS."
         )
 
     return domain_override
@@ -255,10 +256,12 @@ def get_validated_domain_override() -> str | None:
 
 def build_export_url(endpoint: str, agent_id: str, tenant_id: str, use_s2s_endpoint: bool = False) -> str:
     """Construct the full export URL from endpoint and agent ID."""
+    tenant_segment = quote(tenant_id, safe="")
+    agent_segment = quote(agent_id, safe="")
     endpoint_path = (
-        f"/observabilityService/tenants/{tenant_id}/otlp/agents/{agent_id}/traces"
+        f"/observabilityService/tenants/{tenant_segment}/otlp/agents/{agent_segment}/traces"
         if use_s2s_endpoint
-        else f"/observability/tenants/{tenant_id}/otlp/agents/{agent_id}/traces"
+        else f"/observability/tenants/{tenant_segment}/otlp/agents/{agent_segment}/traces"
     )
 
     parsed = urlparse(endpoint)
@@ -508,7 +511,8 @@ def _create_fic_token_resolver(scope_override: Optional[str] = None) -> Callable
                 fmi_path=instance_id,
             )
             if "access_token" not in result:
-                logger.warning("FIC step 1 (app token) failed: %s", result.get("error_description", result))
+                logger.warning("FIC step 1 (app token) failed: %s", result.get("error", "unknown_error"))
+                logger.debug("FIC step 1 (app token) error description: %s", result.get("error_description"))
                 return None
             agent_token = result["access_token"]
 
@@ -523,7 +527,8 @@ def _create_fic_token_resolver(scope_override: Optional[str] = None) -> Callable
                 scopes=["api://AzureAdTokenExchange/.default"],
             )
             if "access_token" not in result:
-                logger.warning("FIC step 2 (instance token) failed: %s", result.get("error_description", result))
+                logger.warning("FIC step 2 (instance token) failed: %s", result.get("error", "unknown_error"))
+                logger.debug("FIC step 2 (instance token) error description: %s", result.get("error_description"))
                 return None
             instance_token = result["access_token"]
 
@@ -537,7 +542,8 @@ def _create_fic_token_resolver(scope_override: Optional[str] = None) -> Callable
                 },
             )
             if "access_token" not in result:
-                logger.warning("FIC step 3 (user FIC token) failed: %s", result.get("error_description", result))
+                logger.warning("FIC step 3 (user FIC token) failed: %s", result.get("error", "unknown_error"))
+                logger.debug("FIC step 3 (user FIC token) error description: %s", result.get("error_description"))
                 return None
 
             access_token = result["access_token"]
@@ -550,7 +556,8 @@ def _create_fic_token_resolver(scope_override: Optional[str] = None) -> Callable
             return access_token  # type: ignore[no-any-return]
 
         except Exception:
-            logger.warning("FIC token flow failed.", exc_info=True)
+            logger.warning("FIC token flow failed.")
+            logger.debug("FIC token flow failure details.", exc_info=True)
             return None
 
     return _resolve
@@ -635,22 +642,11 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return val in ("true", "1", "yes", "on")
 
 
-def coerce_storage_directory(value: Optional[str | Path]) -> Optional[Path]:
-    """Normalize a ``storage_directory`` option to a ``Path`` or ``None``.
-
-    ``None`` selects the platform default path. An explicitly empty or
-    whitespace-only string is rejected with :class:`ValueError` so it is never
-    silently treated as "use the default".
-    """
-    if value is None:
-        return None
-    if isinstance(value, Path):
-        return value
-    if isinstance(value, str):
-        if not value.strip():
-            raise ValueError("storage_directory must be a non-empty path or None")
+def coerce_storage_directory(value: Optional[str | Path]) -> Optional[str | Path]:
+    """Convert nonblank paths, deferring validation to nonfatal storage initialization."""
+    if isinstance(value, str) and value.strip():
         return Path(value)
-    raise ValueError("storage_directory must be a string path, Path, or None")
+    return value
 
 
 def create_a365_components(
@@ -669,8 +665,11 @@ def create_a365_components(
         ``token_resolver`` when set.
     :param disable_offline_storage: When True, disables durable delivery (no disk writes or
         replay). Defaults to False.
-    :param storage_directory: Custom directory for durable offline storage. When None, a
-        platform default path is used. Defaults to None.
+    :param storage_directory: Root for an Agent365-only ``a365`` cache subdirectory.
+        When None, Azure Monitor's default path resolver selects an Agent365 namespace.
+        Invalid configuration disables only offline delivery, with an error log.
+        Use separate sibling roots for Agent365 and Azure Monitor;
+        shared or overlapping cache paths are unsupported and are not rejected.
 
     All other configuration is read from environment variables:
       - ``ENABLE_A365_OBSERVABILITY_EXPORTER`` -- must be true for the HTTP exporter

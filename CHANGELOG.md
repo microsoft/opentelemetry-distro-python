@@ -1,8 +1,80 @@
 # Release History
 # Unreleased
 
+### Bugs Fixed
+- Agent365 exporter refuses live exports to non-HTTPS endpoints before resolving a bearer token, rejects `.` and `..` tenant and agent IDs, encodes tenant and agent IDs as URL path segments, disables redirects, and keeps response bodies, headers and token-acquisition error details out of default-level logs.
+  ([#333](https://github.com/microsoft/opentelemetry-distro-python/pull/333))
+- Skip A365 OpenAI Agents instrumentation when the optional `openai-agents` SDK is not installed.
+  ([#325](https://github.com/microsoft/opentelemetry-distro-python/pull/325))
+
+### Other Changes
+- Add Azure Monitor multi-endpoint routing documentation, a multi-endpoint routing
+  sample, and regression tests.
+  ([#303](https://github.com/microsoft/opentelemetry-distro-python/pull/303))
+
+# 1.6.0 (2026-11-05)
+
+### Features Added
+- Add handoff details to Agent365 tool spans, including the transfer mode and target agent, human, or workflow.
+  ([#309](https://github.com/microsoft/opentelemetry-distro-python/pull/309))
+- Record full endpoint URLs on Agent365 tool spans with `ServiceEndpoint.from_url()`.
+  ([#311](https://github.com/microsoft/opentelemetry-distro-python/pull/311))
+
+### Breaking Changes
+- Agent365 offline delivery now reuses Azure Monitor's JSON-blob storage provider,
+  file leases, Unix permission handling, and Windows ACL handling instead of a
+  separate SQLite implementation. Explicit roots use an `a365` child;
+  implicit paths use Azure Monitor's resolver with an Agent365 namespace.
+  When both exporters are enabled, configure separate sibling storage roots
+  for independent capacity and replay. Shared or overlapping cache paths are
+  unsupported and are not detected or rejected automatically.
+  This changes cache layout, format, and default locations on all platforms,
+  including Linux and macOS. Drain existing SQLite backlogs with the previous
+  SDK before upgrading; no automatic migration or legacy replay is performed.
+  Provision a private service-account-owned root (normally `0700` on Unix),
+  review ACLs and ancestors, and protect against path replacement. Upstream
+  cache permission enforcement remains enabled.
+  ([#300](https://github.com/microsoft/opentelemetry-distro-python/pull/300))
+- Explicit Agent365 roots on Linux/macOS must not be symlinks, foreign-owned
+  (other than root), or group/world-writable. Invalid roots disable offline
+  delivery without changing their permissions. Missing roots are created with
+  mode `0700` subject to umask and validated before cache initialization.
+  ([#300](https://github.com/microsoft/opentelemetry-distro-python/pull/300))
+
+### Bugs Fixed
+- Export Agent365 `text_completion` and `generate_content` inference spans instead of filtering them out.
+  ([#316](https://github.com/microsoft/opentelemetry-distro-python/pull/316))
+- Continue Agent365 durable replay for healthy identities when another identity is retrying or blocked,
+  scanning up to 100 records while limiting each pass to 10 delivery attempts.
+  ([#316](https://github.com/microsoft/opentelemetry-distro-python/pull/316))
+- Invalid Agent365 storage configuration or provider initialization failure logs
+  a nonfatal error and disables only offline buffering/replay, preserving online
+  export. Explicit offline disablement bypasses storage initialization.
+  ([#300](https://github.com/microsoft/opentelemetry-distro-python/pull/300))
+- Malformed durable records with oversized numeric timestamps are logged and
+  discarded without interrupting replay of valid records in the same batch.
+  ([#300](https://github.com/microsoft/opentelemetry-distro-python/pull/300))
+- Normalize configured Agent365 roots with the storage provider's `abspath`
+  rules before validation, so symlinks followed by `..` cannot redirect the
+  checks to a different root. Legacy-backlog warnings use the same root.
+  ([#300](https://github.com/microsoft/opentelemetry-distro-python/pull/300))
+- Serialize Agent365 cache enumeration and lease transitions across Windows
+  threads and processes, including storage maintenance, to prevent concurrent
+  consumers from claiming the same record.
+  ([#300](https://github.com/microsoft/opentelemetry-distro-python/pull/300))
+- Isolate Agent365 storage setup diagnostics from Azure Monitor's process-global
+  customer SDKStats state while preserving upstream permission enforcement.
+  ([#300](https://github.com/microsoft/opentelemetry-distro-python/pull/300))
+- Log blob deletion-check filesystem errors without interrupting replay of
+  other valid Agent365 records in the same batch. Verify deletion with `stat()`
+  so Python 3.14 does not silently treat access failures as missing blobs.
+  ([#300](https://github.com/microsoft/opentelemetry-distro-python/pull/300))
+- Include the request's session ID on Agent365 tool and inference spans without requiring a baggage processor.
+  ([#310](https://github.com/microsoft/opentelemetry-distro-python/pull/310))
+
 ### Other Changes
 - Update the `AZURE_OPENAI_API_VERSION` fallback version in integration tests
+  ([#302](https://github.com/microsoft/opentelemetry-distro-python/pull/302))
 
 # 1.5.0 (2026-10-20)
 ### Features Added

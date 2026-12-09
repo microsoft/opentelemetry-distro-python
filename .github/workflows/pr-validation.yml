@@ -22,10 +22,12 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Verify CHANGELOG.md was updated
+      - name: Verify CHANGELOG.md was updated and links this PR
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
         run: |
           if git diff --name-only "$BASE_SHA...$HEAD_SHA" | grep -qx 'CHANGELOG.md'; then
             echo "CHANGELOG.md was updated."
@@ -34,6 +36,46 @@ jobs:
             echo "Add an entry to CHANGELOG.md, or apply the 'skip-changelog' label if this change does not warrant one."
             exit 1
           fi
+
+          added_changelog_lines="$(
+            git diff --unified=0 "$BASE_SHA...$HEAD_SHA" -- CHANGELOG.md |
+              awk '
+                /^@@/ {
+                  in_hunk = 1
+                  next
+                }
+                in_hunk && /^\+/ {
+                  print substr($0, 2)
+                }
+              '
+          )"
+          expected_pr_link="([#$PR_NUMBER]($PR_URL))"
+          if grep -Fq "$expected_pr_link" <<< "$added_changelog_lines"; then
+            echo "CHANGELOG.md links to PR #$PR_NUMBER."
+          else
+            echo "::error::New CHANGELOG.md content does not link to this PR."
+            echo "Add $expected_pr_link to the changelog entry, or apply the 'skip-changelog' label."
+            exit 1
+          fi
+
+  lockfile:
+    name: uv.lock is up to date
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.10"
+
+      - name: Install uv
+        run: python -m pip install --upgrade pip uv
+
+      - name: Verify uv.lock is up to date
+        run: uv lock --check --offline
 
   quality:
     name: Black, Pylint, and Mypy
@@ -44,7 +86,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.10"
 
@@ -69,7 +111,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.10"
 
@@ -102,7 +144,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -111,6 +153,32 @@ jobs:
 
       - name: Run tests
         run: tox -e ${{ matrix.tox-env }}
+
+  agent365-storage:
+    name: Agent365 storage (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.10"
+      - name: Install package and pinned storage provider
+        run: python -m pip install -e ".[test]" "azure-monitor-opentelemetry-exporter==1.0.0b59"
+      - name: Exercise real filesystem storage and replay
+        run: >-
+          python -m pytest
+          tests/a365/test_persistent_storage.py
+          tests/a365/test_exporter.py
+          tests/a365/test_durable_restart.py
+          tests/a365/test_handler.py
+          tests/a365/test_replay_coordinator.py
+          tests/test_distro.py -q
 
   build:
     name: Build wheel
@@ -133,7 +201,7 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ steps.python-version.outputs.version }}
 
@@ -158,7 +226,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 

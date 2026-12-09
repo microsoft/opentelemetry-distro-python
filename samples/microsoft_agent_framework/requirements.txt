@@ -1,3 +1,4 @@
 agent-framework-core>=1.19.0
-agent-framework-foundry
+agent-framework-foundry>=1.16.2
+azure-ai-projects>=2.11.0
 microsoft-opentelemetry

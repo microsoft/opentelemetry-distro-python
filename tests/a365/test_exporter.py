@@ -312,6 +312,47 @@ class TestAgent365ExporterExport(unittest.TestCase):
         self.assertIn("custom.host.com", url_arg)
         exporter.shutdown()
 
+    @patch.dict(os.environ, {"A365_OBSERVABILITY_DOMAIN_OVERRIDE": "http://plaintext.example.test"})
+    def test_non_https_live_endpoint_fails_before_resolving_token(self):
+        resolver = MagicMock(return_value="token")
+        exporter = make_exporter(token_resolver=resolver)
+        exporter._post_once = MagicMock(return_value=_delivered())
+        result = exporter.export([_make_span()])
+        self.assertEqual(result, SpanExportResult.FAILURE)
+        resolver.assert_not_called()
+        exporter._post_once.assert_not_called()
+        exporter.shutdown()
+
+    def test_dot_segment_identity_is_dropped_without_blocking_other_groups(self):
+        for bad_tenant, bad_agent in ((".", "a1"), ("..", "a1"), ("t1", "."), ("t1", "..")):
+            with self.subTest(tenant=bad_tenant, agent=bad_agent):
+                resolver = MagicMock(return_value="token")
+                exporter = make_exporter(token_resolver=resolver)
+                exporter._post_once = MagicMock(return_value=_delivered())
+                result = exporter.export(
+                    [_make_span(tenant_id=bad_tenant, agent_id=bad_agent), _make_span(tenant_id="t2", agent_id="a2")]
+                )
+                self.assertEqual(result, SpanExportResult.FAILURE)
+                resolver.assert_called_once_with("a2", "t2")
+                self.assertEqual(exporter._post_once.call_count, 1)
+                self.assertIn("/tenants/t2/", exporter._post_once.call_args[0][0])
+                exporter.shutdown()
+
+    def test_post_once_disables_redirects_and_keeps_response_detail_out_of_error_logs(self):
+        exporter = make_exporter()
+        exporter._session = MagicMock()
+        exporter._session.post.return_value = _make_response(
+            400, headers={"www-authenticate": "secret-challenge"}, text="secret-body"
+        )
+        logger_name = "microsoft.opentelemetry.a365.core.exporters.agent365_exporter"
+        with self.assertLogs(logger_name, level="INFO") as logs:
+            exporter._post_once("https://example.test/traces", "{}", {})
+        self.assertFalse(exporter._session.post.call_args.kwargs["allow_redirects"])
+        joined = "\n".join(logs.output)
+        self.assertNotIn("secret-body", joined)
+        self.assertNotIn("secret-challenge", joined)
+        exporter.shutdown()
+
 
 class TestAgent365ExporterBuildRequest(unittest.TestCase):
     @patch.dict(os.environ, {}, clear=True)
@@ -384,6 +425,7 @@ class TestAgent365ExporterActiveReplayShutdown(unittest.TestCase):
     """
 
     def _make_durable_exporter_with_pending_record(self, storage_dir):
+        storage_dir.mkdir(parents=True, exist_ok=True)
         exporter = _Agent365Exporter(
             token_resolver=lambda a, t: "token",
             storage_directory=storage_dir,
@@ -604,8 +646,8 @@ class TestAgent365ExporterFiltering(unittest.TestCase):
         exporter.shutdown()
 
     @patch.dict(os.environ, {}, clear=True)
-    def test_export_filters_out_unsupported_inference_operation_types(self):
-        """Spans with TextCompletion / GenerateContent are filtered out."""
+    def test_export_filters_out_legacy_non_chat_operation_names(self):
+        """Noncanonical TextCompletion / GenerateContent names remain filtered out."""
         exporter = make_exporter()
         exporter._post_once = MagicMock(return_value=_delivered())
         text_completion_span = _make_span(
@@ -623,17 +665,27 @@ class TestAgent365ExporterFiltering(unittest.TestCase):
 
     @patch.dict(os.environ, {}, clear=True)
     def test_export_does_not_normalize_canonical_operation_names(self):
-        """invoke_agent / execute_tool / output_messages / chat are not rewritten."""
+        """Canonical operation names, including non-chat inference, are exported unchanged."""
         exporter = make_exporter()
         exporter._post_once = MagicMock(return_value=_delivered())
-        for op in ("invoke_agent", "execute_tool", "output_messages", "chat"):
-            with self.subTest(operation_name=op):
-                exporter._post_once.reset_mock()
-                span = _make_span(name=f"{op}_span", trace_id=1, span_id=2, operation_name=op)
-                result = exporter.export([span])
-                self.assertEqual(result, SpanExportResult.SUCCESS)
-                exporter._post_once.assert_called_once()
-        exporter.shutdown()
+        try:
+            for op in (
+                "invoke_agent",
+                "execute_tool",
+                "output_messages",
+                "chat",
+                "text_completion",
+                "generate_content",
+            ):
+                with self.subTest(operation_name=op):
+                    exporter._post_once.reset_mock()
+                    span = _make_span(name=f"{op}_span", trace_id=1, span_id=2, operation_name=op)
+                    result = exporter.export([span])
+                    self.assertEqual(result, SpanExportResult.SUCCESS)
+                    exporter._post_once.assert_called_once()
+                    self.assertEqual(span.attributes["gen_ai.operation.name"], op)
+        finally:
+            exporter.shutdown()
 
 
 # ---------------------------------------------------------------------------
@@ -813,24 +865,125 @@ class TestAgent365ExporterDurableDelivery(unittest.TestCase):
         exporter._post_once.assert_not_called()
         exporter.shutdown()
 
+    @patch.dict(os.environ, {}, clear=True)
+    def test_dot_segment_replay_identity_is_dropped_before_resolving_token(self):
+        for bad_tenant, bad_agent in ((".", "a1"), ("..", "a1"), ("t1", "."), ("t1", "..")):
+            with self.subTest(tenant=bad_tenant, agent=bad_agent):
+                resolver = MagicMock(return_value="token")
+                exporter = make_exporter(token_resolver=resolver)
+                exporter._post_once = MagicMock()
+                result = exporter._replay_record(_make_durable_record(tenant_id=bad_tenant, agent_id=bad_agent))
+                self.assertIs(result.disposition, DeliveryDisposition.PERMANENT)
+                resolver.assert_not_called()
+                exporter._post_once.assert_not_called()
+                exporter.shutdown()
+
 
 class TestAgent365ExporterStorageDirectory(unittest.TestCase):
     """End-to-end behavior of the storage_directory option and no-leak checks."""
 
     @patch.dict(os.environ, {}, clear=True)
+    def test_invalid_roots_disable_only_offline_delivery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            file_root = root / "file"
+            file_root.touch()
+            for storage_dir in ("", "  ", 123, file_root):
+                with self.subTest(storage_directory=storage_dir):
+                    exporter = _Agent365Exporter(
+                        token_resolver=lambda a, t: "token",
+                        storage_directory=storage_dir,
+                        enable_durable_delivery=True,
+                    )
+                    exporter._post_once = MagicMock(return_value=_delivered())  # type: ignore[method-assign]
+                    try:
+                        with self.assertLogs(exporter_module.logger, level="ERROR") as logs:
+                            self.assertIs(exporter.export([_make_span()]), SpanExportResult.SUCCESS)
+                        self.assertIn("Durable delivery disabled", "\n".join(logs.output))
+                        self.assertFalse(exporter._enable_durable_delivery)
+                        self.assertIsNone(exporter._storage)
+                        self.assertIsNone(exporter._replay)
+                        with patch.object(exporter_module, "PersistentStorage") as storage:
+                            self.assertIs(exporter.export([_make_span()]), SpanExportResult.SUCCESS)
+                            storage.assert_not_called()
+                        exporter._post_once.return_value = _retryable(30)
+                        self.assertIs(exporter.export([_make_span()]), SpanExportResult.FAILURE)
+                    finally:
+                        exporter.shutdown()
+            self.assertEqual([p.name for p in root.iterdir()], ["file"])
+
+    @patch.dict(os.environ, {}, clear=True)
+    @unittest.skipIf(os.name == "nt", "Unix configured-root validation")
+    def test_symlinked_root_disables_only_offline_delivery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "target"
+            target.mkdir(mode=0o750)
+            root = Path(tmp) / "root"
+            root.symlink_to(target, target_is_directory=True)
+            before = target.stat().st_mode
+            exporter = _Agent365Exporter(token_resolver=lambda a, t: "token", storage_directory=root)
+            exporter._post_once = MagicMock(return_value=_delivered())  # type: ignore[method-assign]
+            try:
+                with self.assertLogs(exporter_module.logger, level="ERROR") as logs:
+                    self.assertIs(exporter.export([_make_span()]), SpanExportResult.SUCCESS)
+                self.assertIn("storage root", "\n".join(logs.output))
+                self.assertFalse(exporter._enable_durable_delivery)
+                self.assertIsNone(exporter._storage)
+                self.assertIsNone(exporter._replay)
+            finally:
+                exporter.shutdown()
+            self.assertEqual(target.stat().st_mode, before)
+            self.assertEqual(list(target.iterdir()), [])
+
+    @patch.dict(os.environ, {}, clear=True)
+    def test_storage_initialization_failure_keeps_online_export_running(self):
+        exporter = _Agent365Exporter(token_resolver=lambda a, t: "token")
+        exporter._post_once = MagicMock(return_value=_delivered())  # type: ignore[method-assign]
+        try:
+            with (
+                patch.object(exporter_module, "PersistentStorage", side_effect=OSError("disk unavailable")) as storage,
+                self.assertLogs(exporter_module.logger, level="ERROR") as logs,
+            ):
+                self.assertIs(exporter.export([_make_span()]), SpanExportResult.SUCCESS)
+                self.assertIs(exporter.export([_make_span()]), SpanExportResult.SUCCESS)
+                storage.assert_called_once()
+            self.assertIn("disk unavailable", "\n".join(logs.output))
+            self.assertIsNone(exporter._storage)
+            self.assertIsNone(exporter._replay)
+        finally:
+            exporter.shutdown()
+
+    @patch.dict(os.environ, {}, clear=True)
     def test_storage_directory_is_honored_end_to_end(self):
         with tempfile.TemporaryDirectory() as tmp:
             storage_dir = Path(tmp) / "queue"
+            storage_dir.mkdir()
             exporter = _Agent365Exporter(
                 token_resolver=lambda a, t: "token",
                 storage_directory=storage_dir,
                 enable_durable_delivery=True,
             )
             exporter._ensure_durable_initialized()
-            # The durable queue database lives under the requested directory.
-            self.assertEqual(exporter._storage.database_path.parent, storage_dir)
-            self.assertTrue((storage_dir / "queue.db").exists())
+            self.assertEqual(exporter._storage.directory, storage_dir / "a365")
+            self.assertTrue((storage_dir / "a365").is_dir())
             exporter.shutdown()
+
+    def test_explicit_disablement_bypasses_invalid_storage_configuration(self):
+        for root in (None, "", " ", "relative-root"):
+            with self.subTest(root=root):
+                exporter = _Agent365Exporter(
+                    token_resolver=lambda a, t: "token",
+                    storage_directory=root,
+                    enable_durable_delivery=False,
+                )
+                exporter._post_once = MagicMock(return_value=_delivered())  # type: ignore[method-assign]
+                try:
+                    with patch.object(exporter_module, "PersistentStorage") as storage:
+                        self.assertIs(exporter.export([_make_span()]), SpanExportResult.SUCCESS)
+                        storage.assert_not_called()
+                        self.assertIsNone(exporter._replay)
+                finally:
+                    exporter.shutdown()
 
     @patch.dict(os.environ, {}, clear=True)
     def test_no_disk_writes_when_durable_delivery_disabled(self):

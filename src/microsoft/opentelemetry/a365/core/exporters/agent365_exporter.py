@@ -96,7 +96,7 @@ class _Agent365Exporter(SpanExporter):
         cluster_category: str = "prod",
         use_s2s_endpoint: bool = False,
         max_payload_bytes: int = DEFAULT_MAX_PAYLOAD_BYTES,
-        storage_directory: Optional[Path] = None,
+        storage_directory: Optional[str | Path] = None,
         enable_durable_delivery: bool = True,
     ):
         if token_resolver is None and contextual_token_resolver is None:
@@ -236,8 +236,20 @@ class _Agent365Exporter(SpanExporter):
         return build_export_url(endpoint, agent_id, tenant_id, use_s2s_endpoint)
 
     @staticmethod
-    def _ensure_https_replay_url(url: str) -> None:
-        if urlparse(url).scheme.lower() != "https":
+    def _is_https_url(url: str) -> bool:
+        try:
+            parsed = urlparse(url)
+        except ValueError:
+            return False
+        return parsed.scheme.lower() == "https" and bool(parsed.hostname)
+
+    @staticmethod
+    def _has_dot_segment_identity(tenant_id: str, agent_id: str) -> bool:
+        return tenant_id in (".", "..") or agent_id in (".", "..")
+
+    @classmethod
+    def _ensure_https_replay_url(cls, url: str) -> None:
+        if not cls._is_https_url(url):
             raise ReplayEndpointError(f"Replay endpoint must use HTTPS before resolving a bearer token: {url}")
 
     def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:  # pylint: disable=too-many-statements
@@ -286,7 +298,27 @@ class _Agent365Exporter(SpanExporter):
                         agent_id,
                     )
 
+                if self._has_dot_segment_identity(tenant_id, agent_id):
+                    logger.error(
+                        "Tenant and agent IDs must not be '.' or '..'; dropping %d spans for tenant %s, agent %s.",
+                        len(activities),
+                        tenant_id,
+                        agent_id,
+                    )
+                    all_delivered_or_stored = False
+                    continue
+
                 url = self._build_export_url(tenant_id, agent_id, self._use_s2s_endpoint)
+                if not self._is_https_url(url):
+                    logger.error(
+                        "Live export endpoint must use HTTPS before resolving a bearer token; "
+                        "dropping %d spans for tenant %s, agent %s.",
+                        len(activities),
+                        tenant_id,
+                        agent_id,
+                    )
+                    all_delivered_or_stored = False
+                    continue
 
                 logger.debug(
                     "Exporting %d spans to endpoint: %s (tenant: %s, agent: %s)",
@@ -334,11 +366,6 @@ class _Agent365Exporter(SpanExporter):
                         all_delivered_or_stored = False
                         continue
 
-                    if not url.lower().startswith("https://"):
-                        logger.warning(
-                            "The authorization token is being sent over a non-HTTPS connection. "
-                            "This may expose credentials in transit."
-                        )
                     headers: dict[str, str | bytes] = {
                         "content-type": "application/json",
                         "authorization": f"Bearer {token}",
@@ -562,6 +589,13 @@ class _Agent365Exporter(SpanExporter):
         :class:`ReplayIdentityError` so the coordinator releases the record for a
         future attempt instead of dropping it.
         """
+        if self._has_dot_segment_identity(record.tenant_id, record.agent_id):
+            logger.error(
+                "Dropping queued record with '.' or '..' tenant or agent ID (tenant %s, agent %s).",
+                record.tenant_id,
+                record.agent_id,
+            )
+            return DeliveryResult(DeliveryDisposition.PERMANENT)
         url = self._build_export_url(
             record.tenant_id,
             record.agent_id,
@@ -621,6 +655,7 @@ class _Agent365Exporter(SpanExporter):
                 data=body.encode("utf-8"),
                 headers=headers,
                 timeout=DEFAULT_HTTP_TIMEOUT_SECONDS,
+                allow_redirects=False,
             )
 
             correlation_id = resp.headers.get("x-ms-correlation-id") or resp.headers.get("request-id") or "N/A"
@@ -650,12 +685,12 @@ class _Agent365Exporter(SpanExporter):
                         record_retry(ENDPOINT_A365, host, status_code)
                 logger.warning(
                     "HTTP %d retryable error; payload will be queued for durable retry. "
-                    "Correlation ID: %s. Response: %s. Retry-After: %s.",
+                    "Correlation ID: %s. Retry-After: %s.",
                     status_code,
                     correlation_id,
-                    response_text,
                     retry_after if retry_after is not None else "N/A",
                 )
+                logger.debug("HTTP %d response body: %s", status_code, response_text)
                 return DeliveryResult(DeliveryDisposition.RETRYABLE, retry_after)
 
             # Permanent: 403 and all other 4xx responses.
@@ -691,20 +726,23 @@ class _Agent365Exporter(SpanExporter):
                 )
             else:
                 logger.error(
-                    "HTTP %d non-retryable error. Correlation ID: %s. Response: %s. "
-                    "WWW-Authenticate: %s. Response headers: %s",
+                    "HTTP %d non-retryable error. Correlation ID: %s.",
                     status_code,
                     correlation_id,
+                )
+                logger.debug(
+                    "HTTP %d response body: %s. WWW-Authenticate: %s.",
+                    status_code,
                     response_text,
                     www_auth or "N/A",
-                    dict(resp.headers),
                 )
             return DeliveryResult(DeliveryDisposition.PERMANENT)
 
         except requests.RequestException as e:
             if record_a365_sdkstats:
                 record_exception(ENDPOINT_A365, host, type(e).__name__)
-            logger.error("Request to %s failed: %s", url, e)
+            logger.error("Request to %s failed: %s", host, type(e).__name__)
+            logger.debug("Request to %s failed: %s", url, e)
             return DeliveryResult(DeliveryDisposition.RETRYABLE)
         finally:
             if record_a365_sdkstats:

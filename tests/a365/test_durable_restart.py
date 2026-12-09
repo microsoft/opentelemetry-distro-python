@@ -89,8 +89,33 @@ def _queue_size(storage) -> int:
     return len(claimed)
 
 
+def test_replay_releases_unattempted_backlog_for_the_next_pass(tmp_path):
+    exporter = _Agent365Exporter(
+        token_resolver=lambda a, t: "test-token",
+        storage_directory=tmp_path / "queue",
+        enable_durable_delivery=True,
+    )
+    try:
+        exporter._ensure_durable_initialized()
+        identity = IdentityKey("t1", "a1", None, False)
+        for _ in range(15):
+            assert exporter._storage.store(DurableRecord.new(identity, '{"resourceSpans":[]}'))
+        exporter._post_once = MagicMock(  # type: ignore[method-assign]
+            return_value=DeliveryResult(DeliveryDisposition.DELIVERED)
+        )
+
+        assert exporter._replay.run_once() is True
+        assert exporter._post_once.call_count == 10
+        assert exporter._replay.run_once() is False
+        assert exporter._post_once.call_count == 15
+        assert _queue_size(exporter._storage) == 0
+    finally:
+        exporter.shutdown()
+
+
 def test_restart_replays_persisted_record_with_fresh_token(tmp_path):
     storage_dir = tmp_path / "queue"
+    storage_dir.mkdir()
 
     # --- Instance A: a retryable send persists the payload, then shuts down. ---
     exporter_a = _Agent365Exporter(
@@ -137,6 +162,7 @@ def test_restart_replays_persisted_record_with_fresh_token(tmp_path):
 
 def test_restart_replays_using_current_exporter_endpoint_settings(tmp_path):
     storage_dir = tmp_path / "queue"
+    storage_dir.mkdir()
 
     exporter_a = _Agent365Exporter(
         token_resolver=lambda a, t: "stale-token",
@@ -179,6 +205,7 @@ def test_restart_replays_using_current_exporter_endpoint_settings(tmp_path):
 
 def test_restart_replays_record_persisted_after_token_failure(tmp_path):
     storage_dir = tmp_path / "queue"
+    storage_dir.mkdir()
 
     # --- Instance A: token resolution fails, so the payload is persisted. ---
     exporter_a = _Agent365Exporter(
@@ -220,6 +247,7 @@ def test_shutdown_blocks_until_active_replay_send_completes_then_removes_record(
     for the next restart instead of cleanly removed.
     """
     storage_dir = tmp_path / "queue"
+    storage_dir.mkdir()
 
     exporter_a = _Agent365Exporter(
         token_resolver=lambda a, t: "token",
