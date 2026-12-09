@@ -312,6 +312,47 @@ class TestAgent365ExporterExport(unittest.TestCase):
         self.assertIn("custom.host.com", url_arg)
         exporter.shutdown()
 
+    @patch.dict(os.environ, {"A365_OBSERVABILITY_DOMAIN_OVERRIDE": "http://plaintext.example.test"})
+    def test_non_https_live_endpoint_fails_before_resolving_token(self):
+        resolver = MagicMock(return_value="token")
+        exporter = make_exporter(token_resolver=resolver)
+        exporter._post_once = MagicMock(return_value=_delivered())
+        result = exporter.export([_make_span()])
+        self.assertEqual(result, SpanExportResult.FAILURE)
+        resolver.assert_not_called()
+        exporter._post_once.assert_not_called()
+        exporter.shutdown()
+
+    def test_dot_segment_identity_is_dropped_without_blocking_other_groups(self):
+        for bad_tenant, bad_agent in ((".", "a1"), ("..", "a1"), ("t1", "."), ("t1", "..")):
+            with self.subTest(tenant=bad_tenant, agent=bad_agent):
+                resolver = MagicMock(return_value="token")
+                exporter = make_exporter(token_resolver=resolver)
+                exporter._post_once = MagicMock(return_value=_delivered())
+                result = exporter.export(
+                    [_make_span(tenant_id=bad_tenant, agent_id=bad_agent), _make_span(tenant_id="t2", agent_id="a2")]
+                )
+                self.assertEqual(result, SpanExportResult.FAILURE)
+                resolver.assert_called_once_with("a2", "t2")
+                self.assertEqual(exporter._post_once.call_count, 1)
+                self.assertIn("/tenants/t2/", exporter._post_once.call_args[0][0])
+                exporter.shutdown()
+
+    def test_post_once_disables_redirects_and_keeps_response_detail_out_of_error_logs(self):
+        exporter = make_exporter()
+        exporter._session = MagicMock()
+        exporter._session.post.return_value = _make_response(
+            400, headers={"www-authenticate": "secret-challenge"}, text="secret-body"
+        )
+        logger_name = "microsoft.opentelemetry.a365.core.exporters.agent365_exporter"
+        with self.assertLogs(logger_name, level="INFO") as logs:
+            exporter._post_once("https://example.test/traces", "{}", {})
+        self.assertFalse(exporter._session.post.call_args.kwargs["allow_redirects"])
+        joined = "\n".join(logs.output)
+        self.assertNotIn("secret-body", joined)
+        self.assertNotIn("secret-challenge", joined)
+        exporter.shutdown()
+
 
 class TestAgent365ExporterBuildRequest(unittest.TestCase):
     @patch.dict(os.environ, {}, clear=True)
@@ -823,6 +864,19 @@ class TestAgent365ExporterDurableDelivery(unittest.TestCase):
         resolver.assert_not_called()
         exporter._post_once.assert_not_called()
         exporter.shutdown()
+
+    @patch.dict(os.environ, {}, clear=True)
+    def test_dot_segment_replay_identity_is_dropped_before_resolving_token(self):
+        for bad_tenant, bad_agent in ((".", "a1"), ("..", "a1"), ("t1", "."), ("t1", "..")):
+            with self.subTest(tenant=bad_tenant, agent=bad_agent):
+                resolver = MagicMock(return_value="token")
+                exporter = make_exporter(token_resolver=resolver)
+                exporter._post_once = MagicMock()
+                result = exporter._replay_record(_make_durable_record(tenant_id=bad_tenant, agent_id=bad_agent))
+                self.assertIs(result.disposition, DeliveryDisposition.PERMANENT)
+                resolver.assert_not_called()
+                exporter._post_once.assert_not_called()
+                exporter.shutdown()
 
 
 class TestAgent365ExporterStorageDirectory(unittest.TestCase):
