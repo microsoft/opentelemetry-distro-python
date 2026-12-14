@@ -32,7 +32,7 @@ _SCHEMA_VERSION = 2
 
 
 @contextmanager
-def _storage_lock(directory: str) -> Iterator[bool]:
+def _storage_lock(directory: str | Path) -> Iterator[bool]:
     if sys.platform != "win32":
         yield True
         return
