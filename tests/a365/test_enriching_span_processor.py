@@ -801,10 +801,9 @@ class TestEnrichingBatchSpanProcessorForkSafety(unittest.TestCase):
     """Task 5 hardening finding #2: PID-guard fallback path.
 
     Exercises the enqueue-time PID guard directly, without an actual
-    ``os.fork()``, so it runs on every platform including Windows. The old
-    (pre-"fork") worker thread here is a harmless leftover daemon thread
-    sleeping on a schedule delay far longer than this test's runtime -- in a
-    real fork it simply would not exist in the child at all. End-to-end
+    ``os.fork()``, so it runs on every platform including Windows. The initial
+    worker is not started, matching the absence of the parent worker in a
+    real fork's child process. End-to-end
     ``os.fork()`` coverage lives in ``TestEnrichingBatchSpanProcessorForkPosix``
     below.
     """
@@ -818,17 +817,19 @@ class TestEnrichingBatchSpanProcessorForkSafety(unittest.TestCase):
     def test_pid_change_reinitializes_queue_state_and_worker(self):
         exporter = _RecordingExporter()
         exporter.block()
-        processor = _EnrichingBatchSpanProcessor(
-            exporter,
-            max_queue_size=10,
-            schedule_delay_millis=5_000,
-            max_export_batch_size=10,
-        )
+        with mock.patch.object(threading.Thread, "start"):
+            processor = _EnrichingBatchSpanProcessor(
+                exporter,
+                max_queue_size=10,
+                schedule_delay_millis=5_000,
+                max_export_batch_size=10,
+            )
         try:
             stale_span = _make_span(name="pre-fork")
             processor.on_end(stale_span)
             self.assertEqual(len(processor._queue), 1)
             old_worker = processor._worker_thread
+            self.assertFalse(old_worker.is_alive())
 
             # Simulate "we are now the forked child" -- nothing actually
             # forked, but a stale pid is exactly what a real os.fork()

@@ -684,9 +684,6 @@ class TestRegisterNetworkGaugesAttachesAllSix(unittest.TestCase):
         from azure.monitor.opentelemetry.exporter.statsbeat._manager import (
             StatsbeatManager,
         )
-        from microsoft.opentelemetry._sdkstats._config import (
-            _build_default_sdkstats_config,
-        )
         from microsoft.opentelemetry._sdkstats._network_metrics import (
             _observe_request_duration,
             _observe_request_exception_count,
@@ -696,9 +693,6 @@ class TestRegisterNetworkGaugesAttachesAllSix(unittest.TestCase):
             _observe_request_throttle_count,
             register_network_gauges,
         )
-
-        config = _build_default_sdkstats_config()
-        self.assertTrue(StatsbeatManager().initialize(config))
 
         register_network_gauges()
 

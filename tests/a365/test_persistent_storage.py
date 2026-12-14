@@ -13,6 +13,7 @@ import stat
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -223,7 +224,7 @@ def test_agent365_setup_failure_does_not_change_azure_monitor_sdkstats(tmp_path,
             {"READONLY": False, "EXCEPTION_OCCURRED": monitor_error},
         ):
             with patch(
-                "azure.monitor.opentelemetry.exporter._storage.os.makedirs",
+                "azure.monitor.opentelemetry.exporter._storage._ensure_storage_directory",
                 side_effect=OSError(error_number, "Agent365 setup failed"),
             ):
                 with pytest.raises(OSError, match="Azure Monitor"):
@@ -327,7 +328,10 @@ def test_unreadable_blob_is_logged_and_retained_until_expiry(tmp_path, caplog):
 def test_transient_read_failure_never_deletes_undelivered_telemetry(tmp_path, caplog):
     with PersistentStorage(tmp_path) as storage:
         assert storage.store(_record("retained"))
-        with patch("builtins.open", side_effect=PermissionError("temporary read failure")):
+        with patch(
+            "azure.monitor.opentelemetry.exporter._storage.os.fdopen",
+            side_effect=PermissionError("temporary read failure"),
+        ):
             assert not storage.claim(1, 30)
         assert "failed to read durable record" in caplog.text
         assert len(list(storage.directory.iterdir())) == 1
@@ -613,12 +617,34 @@ def test_provider_rejects_symlinked_cache_without_changing_target(tmp_path):
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows provider ACLs")
 def test_windows_uses_upstream_acl_handling(tmp_path):
-    with patch("azure.monitor.opentelemetry.exporter._storage.subprocess.run") as run:
-        run.return_value.returncode = 0
-        with PersistentStorage(tmp_path) as storage:
-            assert storage.store(_record())
-        args = run.call_args.args[0]
-        assert Path(args[0]).name == "icacls.exe"
-        assert args[1] == str(tmp_path / "a365")
-        assert "/inheritance:r" in args
-        assert "/grant" in args
+    import ntsecuritycon
+    import pywintypes
+    import win32api
+    import win32con
+    import win32security
+    import winerror
+
+    try:
+        token = win32security.OpenThreadToken(win32api.GetCurrentThread(), win32con.TOKEN_QUERY, True)
+    except pywintypes.error as error:
+        if error.winerror != winerror.ERROR_NO_TOKEN:
+            raise
+        token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
+    with closing(token):
+        user = win32security.GetTokenInformation(token, win32security.TokenUser)[0]
+        user_sid = win32security.ConvertSidToStringSid(user)
+
+    with PersistentStorage(tmp_path) as storage:
+        assert storage.store(_record())
+        security = win32security.GetFileSecurity(str(storage.directory), win32security.DACL_SECURITY_INFORMATION)
+        assert security.GetSecurityDescriptorControl()[0] & win32security.SE_DACL_PROTECTED
+        acl = security.GetSecurityDescriptorDacl()
+        assert acl is not None
+        trustees = set()
+        for index in range(acl.GetAceCount()):
+            (kind, flags), access, sid = acl.GetAce(index)
+            assert kind == win32security.ACCESS_ALLOWED_ACE_TYPE
+            assert flags == win32con.OBJECT_INHERIT_ACE | win32con.CONTAINER_INHERIT_ACE
+            assert access == ntsecuritycon.FILE_ALL_ACCESS
+            trustees.add(win32security.ConvertSidToStringSid(sid))
+        assert trustees == {user_sid, "S-1-5-18", "S-1-5-32-544"}
