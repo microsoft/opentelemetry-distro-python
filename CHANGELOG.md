@@ -1,6 +1,14 @@
 # Release History
 # Unreleased
 
+### Breaking Changes
+- Remove `max_payload_bytes` from `Agent365ExporterOptions` and `_Agent365Exporter`.
+  Remove this argument from existing configuration; there is no replacement byte-limit option.
+  Agent365 now uses a fixed internal 2 MiB (2,097,152-byte) estimated batch payload target
+  and a 1.25 MiB (1,310,720-byte) serialized span truncation threshold.
+  Span-count limits and existing truncation/chunking behavior are unchanged.
+  ([#332](https://github.com/microsoft/opentelemetry-distro-python/pull/332))
+
 ### Bugs Fixed
 - Agent365 exporter refuses live exports to non-HTTPS endpoints before resolving a bearer token, rejects `.` and `..` tenant and agent IDs, encodes tenant and agent IDs as URL path segments, disables redirects, and keeps response bodies, headers and token-acquisition error details out of default-level logs.
   ([#333](https://github.com/microsoft/opentelemetry-distro-python/pull/333))

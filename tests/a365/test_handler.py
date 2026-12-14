@@ -135,6 +135,26 @@ class TestA365ExporterOptionsOfflineStorage(unittest.TestCase):
         self.assertTrue(opts.disable_offline_storage)
 
 
+class TestA365PayloadConfigurationRemoval(unittest.TestCase):
+    def test_options_reject_removed_payload_limit(self):
+        from microsoft.opentelemetry.a365.core.exporters.agent365_exporter_options import Agent365ExporterOptions
+
+        with self.assertRaisesRegex(TypeError, "max_payload_bytes"):
+            Agent365ExporterOptions(  # pylint: disable=unexpected-keyword-arg
+                max_payload_bytes=2_097_152,  # type: ignore[call-arg]
+            )
+
+    @patch.dict(os.environ, {"ENABLE_A365_OBSERVABILITY_EXPORTER": "true"}, clear=True)
+    def test_factory_does_not_forward_payload_limit(self):
+        with (
+            patch("microsoft.opentelemetry.a365.core.exporters.agent365_exporter._Agent365Exporter") as exporter_mock,
+            patch("microsoft.opentelemetry.a365.core.exporters.enriching_span_processor._EnrichingBatchSpanProcessor"),
+        ):
+            create_a365_components(token_resolver=lambda a, t: "token")
+
+        self.assertNotIn("max_payload_bytes", exporter_mock.call_args.kwargs)
+
+
 class TestCreateA365ComponentsOfflineStorage(unittest.TestCase):
     """Tests that create_a365_components forwards offline-storage options."""
 

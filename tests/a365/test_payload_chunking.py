@@ -125,18 +125,35 @@ class TestChunkBySize(unittest.TestCase):
 
 
 class TestTruncateSpanVerification(unittest.TestCase):
-    MAX = 250 * 1024
+    MAX = 1_310_720
 
     def test_leaves_small_span_unchanged(self) -> None:
         span = _make_otlp_span({"k": "small"})
         self.assertEqual(truncate_span(span)["attributes"]["k"], "small")
 
     def test_shrinks_oversize_span_below_limit(self) -> None:
-        span = _make_otlp_span({"small": "ok", "fat": "x" * 300_000})
+        span = _make_otlp_span({"small": "ok", "fat": "x" * 1_400_000})
         result = truncate_span(span)
         self.assertLessEqual(len(json.dumps(result).encode("utf-8")), self.MAX)
         self.assertEqual(result["attributes"]["small"], "ok")
         self.assertEqual(result["attributes"]["fat"], "TRUNCATED")
+
+    def test_truncates_only_above_exact_serialized_byte_threshold(self) -> None:
+        for delta in (-1, 0, 1):
+            with self.subTest(delta=delta):
+                span = _make_otlp_span({"payload": ""})
+                overhead = len(json.dumps(span, separators=(",", ":")).encode("utf-8"))
+                value = "x" * (self.MAX + delta - overhead)
+                span["attributes"]["payload"] = value
+
+                result = truncate_span(span)
+
+                if delta <= 0:
+                    self.assertTrue(result is span, "Spans at or below the threshold must remain untouched")
+                    self.assertEqual(result["attributes"]["payload"], value)
+                else:
+                    self.assertEqual(result["attributes"]["payload"], "TRUNCATED")
+                    self.assertEqual(span["attributes"]["payload"], value)
 
 
 class TestExporterChunking(unittest.TestCase):
@@ -145,7 +162,7 @@ class TestExporterChunking(unittest.TestCase):
     def setUp(self) -> None:
         self.token_resolver = Mock(return_value="test_token")
 
-    def _make_span(self, span_id: int, attribute_size: int) -> ReadableSpan:
+    def _make_span(self, span_id: int, attribute_size: int, resource_attributes: dict | None = None) -> ReadableSpan:
         mock_span = Mock(spec=ReadableSpan)
         mock_span.name = f"span_{span_id}"
 
@@ -182,7 +199,7 @@ class TestExporterChunking(unittest.TestCase):
         mock_span.instrumentation_scope = scope
 
         resource = Mock()
-        resource.attributes = {"service.name": "test"}
+        resource.attributes = resource_attributes if resource_attributes is not None else {"service.name": "test"}
         mock_span.resource = resource
         return mock_span
 
@@ -191,13 +208,12 @@ class TestExporterChunking(unittest.TestCase):
         exporter = _Agent365Exporter(
             token_resolver=self.token_resolver,
             cluster_category="test",
-            max_payload_bytes=300_000,
             enable_durable_delivery=False,
         )
+        self.addCleanup(exporter.shutdown)
 
-        # Each span carries ~200 KB of payload; with a 300 KB chunk limit,
-        # 5 spans should yield at least 2 chunks.
-        spans = [self._make_span(span_id=i + 1, attribute_size=200_000) for i in range(5)]
+        # Three ~600 KB spans fit below the fixed 2 MiB estimated target.
+        spans = [self._make_span(span_id=i + 1, attribute_size=600_000) for i in range(6)]
 
         with patch.object(
             exporter, "_post_once", return_value=DeliveryResult(DeliveryDisposition.DELIVERED)
@@ -205,28 +221,80 @@ class TestExporterChunking(unittest.TestCase):
             result = exporter.export(spans)
 
         self.assertEqual(result, SpanExportResult.SUCCESS)
-        self.assertGreaterEqual(mock_post.call_count, 2)
+        self.assertEqual(mock_post.call_count, 2)
 
         # Each chunk body must be valid JSON with the expected envelope structure.
-        total_spans_sent = 0
+        sent_names = []
         for call in mock_post.call_args_list:
             _, body, _ = call.args
             data = json.loads(body)
             self.assertIn("resourceSpans", data)
             scope_spans = data["resourceSpans"][0]["scopeSpans"]
-            for ss in scope_spans:
-                total_spans_sent += len(ss["spans"])
-        self.assertEqual(total_spans_sent, len(spans))
+            chunk_spans = [span for ss in scope_spans for span in ss["spans"]]
+            self.assertEqual(len(chunk_spans), 3)
+            self.assertLessEqual(sum(estimate_span_bytes(span) for span in chunk_spans), 2_097_152)
+            for span in chunk_spans:
+                self.assertEqual(span["attributes"]["payload"], "x" * 600_000)
+                sent_names.append(span["name"])
+        self.assertEqual(sent_names, [span.name for span in spans])
+
+    @patch.dict("os.environ", {}, clear=True)
+    def test_chunks_only_above_exact_estimated_batch_target(self) -> None:
+        exporter = _Agent365Exporter(
+            token_resolver=self.token_resolver,
+            enable_durable_delivery=False,
+        )
+        self.addCleanup(exporter.shutdown)
+        spans = [self._make_span(span_id=i + 1, attribute_size=100) for i in range(3)]
+        with (
+            patch(
+                "microsoft.opentelemetry.a365.core.exporters.agent365_exporter.estimate_span_bytes",
+                side_effect=[1_048_576, 1_048_576, 1],
+            ),
+            patch.object(
+                exporter, "_post_once", return_value=DeliveryResult(DeliveryDisposition.DELIVERED)
+            ) as mock_post,
+        ):
+            result = exporter.export(spans)
+
+        self.assertEqual(result, SpanExportResult.SUCCESS)
+        chunk_sizes = [
+            sum(len(scope["spans"]) for scope in json.loads(call.args[1])["resourceSpans"][0]["scopeSpans"])
+            for call in mock_post.call_args_list
+        ]
+        self.assertEqual(chunk_sizes, [2, 1])
+
+    @patch.dict("os.environ", {}, clear=True)
+    def test_envelope_exceeding_target_warns_but_is_sent(self) -> None:
+        exporter = _Agent365Exporter(
+            token_resolver=self.token_resolver,
+            enable_durable_delivery=False,
+        )
+        self.addCleanup(exporter.shutdown)
+        span = self._make_span(span_id=1, attribute_size=100, resource_attributes={"large.resource": "x" * 2_097_152})
+
+        with (
+            self.assertLogs("microsoft.opentelemetry.a365.core.exporters.agent365_exporter", level="WARNING") as logs,
+            patch.object(
+                exporter, "_post_once", return_value=DeliveryResult(DeliveryDisposition.DELIVERED)
+            ) as mock_post,
+        ):
+            result = exporter.export([span])
+
+        self.assertEqual(result, SpanExportResult.SUCCESS)
+        mock_post.assert_called_once()
+        self.assertGreater(len(mock_post.call_args.args[1].encode("utf-8")), 2_097_152)
+        self.assertTrue(any("exceeds estimated batch payload target (2097152)" in line for line in logs.output))
 
     @patch.dict("os.environ", {}, clear=True)
     def test_chunk_failure_short_circuits_remaining_chunks(self) -> None:
         exporter = _Agent365Exporter(
             token_resolver=self.token_resolver,
             cluster_category="test",
-            max_payload_bytes=300_000,
             enable_durable_delivery=False,
         )
-        spans = [self._make_span(span_id=i + 1, attribute_size=200_000) for i in range(5)]
+        self.addCleanup(exporter.shutdown)
+        spans = [self._make_span(span_id=i + 1, attribute_size=600_000) for i in range(6)]
 
         # A retryable failure blocks the identity gate; with durable storage
         # disabled the payload cannot be stored, so the export fails and the
