@@ -1,6 +1,9 @@
 # Release History
 # Unreleased
 
+### Other Changes
+- Declare support for Python 3.15 to align with [upstream OpenTelemetry](https://github.com/open-telemetry/opentelemetry-python-contrib/pull/5238)
+
 # 1.6.1 (2026-12-14)
 
 ### Bugs Fixed
