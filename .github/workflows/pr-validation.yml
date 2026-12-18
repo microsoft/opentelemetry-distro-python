@@ -138,6 +138,8 @@ jobs:
             tox-env: pytest-py313
           - python-version: "3.14"
             tox-env: pytest-py314
+          - python-version: "3.15"
+            tox-env: pytest-py315
 
     steps:
       - name: Check out repository

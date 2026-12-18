@@ -63,7 +63,7 @@ Regenerate rather than manually replacing only the registry value: `uv.lock` als
 Run all environments at once or pick individual ones.
 
 ```bash
-# Run everything (pylint, mypy, black, tests on Python 3.10-3.14)
+# Run everything (pylint, mypy, black, tests on Python 3.10-3.15)
 tox
 
 # Run a single check
@@ -75,7 +75,7 @@ tox -e black        # Format with black
 tox -e pytest-py312
 
 # Run tests on multiple Python versions
-tox -e pytest-py310,pytest-py311,pytest-py312,pytest-py313,pytest-py314
+tox -e pytest-py310,pytest-py311,pytest-py312,pytest-py313,pytest-py314,pytest-py315
 
 # Pass extra arguments to pytest
 tox -e pytest-py312 -- -k test_name -v
